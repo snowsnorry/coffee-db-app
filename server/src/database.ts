@@ -13,6 +13,14 @@ const LOCK_KEY_1 = 1668247139;
 const LOCK_KEY_2 = 1;
 const LOCK_WAIT_MS = 30_000;
 const LOCK_RETRY_MS = 250;
+const CONNECTION_RETRY_DELAYS_MS = [1_000, 2_000];
+const RETRYABLE_CONNECTION_CODES = new Set([
+  "ETIMEDOUT",
+  "ECONNRESET",
+  "ECONNREFUSED",
+  "EAI_AGAIN",
+  "57P03", // PostgreSQL is not ready to accept connections.
+]);
 const wait = (milliseconds: number) =>
   new Promise((resolve) => setTimeout(resolve, milliseconds));
 const ignoreError = () => undefined;
@@ -31,6 +39,39 @@ export function createDatabase(connectionString: string) {
   return pool;
 }
 
+// pg-pool reports some connection timeouts without an error code.
+// Never print raw driver messages, which can include connection details.
+function databaseErrorCode(error: unknown) {
+  if (!(error instanceof Error)) return "unknown";
+  if (
+    error.message === "Connection terminated due to connection timeout" ||
+    error.message === "timeout exceeded when trying to connect" ||
+    error.message === "timeout expired"
+  )
+    return "ETIMEDOUT";
+  const code = (error as NodeJS.ErrnoException).code;
+  return code && /^[A-Z0-9_]{5,40}$/.test(code) ? code : "unknown";
+}
+
+async function connectForSchema(pool: SchemaDatabase) {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await pool.connect();
+    } catch (error) {
+      const code = databaseErrorCode(error);
+      const delay = CONNECTION_RETRY_DELAYS_MS[attempt];
+      if (delay === undefined || !RETRYABLE_CONNECTION_CODES.has(code)) {
+        process.stderr.write(`Database connection failed (${code})\n`);
+        throw error;
+      }
+      process.stderr.write(
+        `Database connection failed (${code}), retrying in ${delay} ms\n`,
+      );
+      await wait(delay);
+    }
+  }
+}
+
 async function acquireSchemaLock(
   client: Awaited<ReturnType<SchemaDatabase["connect"]>>,
 ) {
@@ -43,17 +84,22 @@ async function acquireSchemaLock(
     if (result.rows[0]?.acquired === true) return;
     await wait(LOCK_RETRY_MS);
   } while (Date.now() < deadline);
-  throw new Error("Timed out waiting for database schema initialization lock");
+  throw Object.assign(
+    new Error("Timed out waiting for database schema initialization lock"),
+    { code: "LOCK_TIMEOUT" },
+  );
 }
 
 export async function ensureDatabaseSchema(pool: SchemaDatabase) {
-  const client = await pool.connect();
+  const client = await connectForSchema(pool);
+  let stage = "lock";
   let lockAcquired = false;
   let transactionOpen = false;
   try {
     await acquireSchemaLock(client);
     lockAcquired = true;
 
+    stage = "tables";
     await client.query("BEGIN");
     transactionOpen = true;
     await client.query("SET LOCAL lock_timeout = '30s'");
@@ -62,6 +108,7 @@ export async function ensureDatabaseSchema(pool: SchemaDatabase) {
     await client.query("COMMIT");
     transactionOpen = false;
 
+    stage = "indexes";
     await client.query("SET lock_timeout = '30s'");
     await client.query("SET statement_timeout = 0");
     for (const index of DATABASE_INDEXES) {
@@ -79,6 +126,9 @@ export async function ensureDatabaseSchema(pool: SchemaDatabase) {
       await client.query(index.sql);
     }
   } catch (error) {
+    process.stderr.write(
+      `Database schema failed at ${stage} (${databaseErrorCode(error)})\n`,
+    );
     if (transactionOpen) {
       await client.query("ROLLBACK").catch(ignoreError);
     }

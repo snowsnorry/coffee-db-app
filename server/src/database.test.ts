@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 const on = vi.fn();
 vi.mock("pg", () => ({
   Pool: class {
@@ -8,6 +8,10 @@ vi.mock("pg", () => ({
 import { createDatabase, ensureDatabaseSchema } from "./database.js";
 import { DATABASE_INDEXES, DATABASE_TABLES_SQL } from "./databaseSchema.js";
 describe("database pool", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
   it("registers a safe idle error handler", () => {
     const write = vi.spyOn(process.stderr, "write").mockReturnValue(true);
     expect(createDatabase("postgresql://localhost/test")).toBeDefined();
@@ -17,6 +21,66 @@ describe("database pool", () => {
       "Database pool connection unavailable\n",
     );
     write.mockRestore();
+  });
+
+  it("retries a connection timeout before running schema SQL once", async () => {
+    vi.useFakeTimers();
+    const write = vi.spyOn(process.stderr, "write").mockReturnValue(true);
+    const query = vi
+      .fn()
+      .mockResolvedValue({ rows: [{ acquired: true, valid: true }] });
+    const release = vi.fn();
+    const connect = vi
+      .fn()
+      .mockRejectedValueOnce(
+        new Error("Connection terminated due to connection timeout"),
+      )
+      .mockResolvedValue({ query, release });
+
+    const initialization = ensureDatabaseSchema({ connect });
+    await vi.advanceTimersByTimeAsync(999);
+    expect(connect).toHaveBeenCalledOnce();
+    expect(query).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    await initialization;
+
+    expect(connect).toHaveBeenCalledTimes(2);
+    expect(write).toHaveBeenCalledWith(expect.stringContaining("ETIMEDOUT"));
+    expect(
+      query.mock.calls.filter(([sql]) => sql === DATABASE_TABLES_SQL),
+    ).toHaveLength(1);
+    expect(release).toHaveBeenCalledOnce();
+  });
+
+  it("bounds retries and omits connection details from logs", async () => {
+    vi.useFakeTimers();
+    const write = vi.spyOn(process.stderr, "write").mockReturnValue(true);
+    const error = Object.assign(new Error("secret connection details"), {
+      code: "ECONNRESET",
+    });
+    const connect = vi.fn().mockRejectedValue(error);
+    const rejection = expect(ensureDatabaseSchema({ connect })).rejects.toBe(
+      error,
+    );
+    await vi.advanceTimersByTimeAsync(3000);
+    await rejection;
+
+    expect(connect).toHaveBeenCalledTimes(3);
+    expect(write).toHaveBeenLastCalledWith(
+      expect.stringContaining("ECONNRESET"),
+    );
+    expect(JSON.stringify(write.mock.calls)).not.toContain("secret");
+  });
+
+  it("fails immediately on invalid credentials without logging them", async () => {
+    const write = vi.spyOn(process.stderr, "write").mockReturnValue(true);
+    const error = Object.assign(new Error("secret password"), {
+      code: "28P01",
+    });
+    const connect = vi.fn().mockRejectedValue(error);
+    await expect(ensureDatabaseSchema({ connect })).rejects.toBe(error);
+    expect(connect).toHaveBeenCalledOnce();
+    expect(write).toHaveBeenCalledWith("Database connection failed (28P01)\n");
   });
 
   it("creates tables and concurrent indexes before releasing the client", async () => {
@@ -46,7 +110,10 @@ describe("database pool", () => {
   });
 
   it("rolls back and releases the client when schema creation fails", async () => {
-    const error = new Error("database detail");
+    const write = vi.spyOn(process.stderr, "write").mockReturnValue(true);
+    const error = Object.assign(new Error("database detail"), {
+      code: "ECONNRESET",
+    });
     const query = vi.fn().mockImplementation((sql: string) => {
       if (sql.startsWith("SELECT pg_try_advisory_lock")) {
         return Promise.resolve({ rows: [{ acquired: true }] });
@@ -56,12 +123,13 @@ describe("database pool", () => {
     });
     const release = vi.fn();
 
-    await expect(
-      ensureDatabaseSchema({
-        connect: vi.fn().mockResolvedValue({ query, release }),
-      }),
-    ).rejects.toBe(error);
+    const connect = vi.fn().mockResolvedValue({ query, release });
+    await expect(ensureDatabaseSchema({ connect })).rejects.toBe(error);
 
+    expect(connect).toHaveBeenCalledOnce();
+    expect(write).toHaveBeenCalledWith(
+      "Database schema failed at tables (ECONNRESET)\n",
+    );
     expect(query).toHaveBeenCalledWith("ROLLBACK");
     expect(release).toHaveBeenCalledOnce();
   });
@@ -96,6 +164,7 @@ describe("database pool", () => {
 
   it("bounds the wait for another schema initializer", async () => {
     vi.useFakeTimers();
+    const write = vi.spyOn(process.stderr, "write").mockReturnValue(true);
     vi.setSystemTime(0);
     const query = vi.fn().mockResolvedValue({ rows: [{ acquired: false }] });
     const release = vi.fn();
@@ -110,6 +179,8 @@ describe("database pool", () => {
 
     await rejection;
     expect(release).toHaveBeenCalledOnce();
-    vi.useRealTimers();
+    expect(write).toHaveBeenCalledWith(
+      "Database schema failed at lock (LOCK_TIMEOUT)\n",
+    );
   });
 });
